@@ -106,8 +106,9 @@ small{display:block;color:#5b6670;font-size:13px;margin-top:4px}
   <button class="btn" data-close>Voltar a jogar</button>
 </div></div>
 
-<script src="peerjs.min.js"></script>
-<script>window.Peer||document.write('<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"><\/script>')</script>
+<script src="firebase-app-compat.js"></script>
+<script src="firebase-database-compat.js"></script>
+<script src="firebase-config.js"></script>
 <script>
 {
 const $=id=>document.getElementById(id);
@@ -363,58 +364,78 @@ function goalFx(by,name,bi){
   if(net.role!=='solo')toast(by===net.me?'Gol seu!':`Gol de ${name}!`);
 }
 
-/* ---------- online (PeerJS, até 6) ---------- */
-const net={role:'solo',me:'H',peer:null,conns:{},host:null,rp:{},kq:[],code:'',tick:0,
-  send(m){if(this.role==='client'&&this.host&&this.host.open)try{this.host.send(m)}catch(e){}},
-  bcast(m){for(const c of Object.values(this.conns))if(c.open)try{c.send(m)}catch(e){}}};
-const cleanName=v=>String(v==null?'':v).replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e]/g,'').trim().slice(0,12)||'Craque';
+/* ---------- online (Firebase Realtime Database, até 6) ---------- */
+const net={role:'solo',me:'H',ref:null,rp:{},kq:[],code:'',tick:0,offs:[],goalN:0,
+  send(m){if(this.role!=='client'||!this.ref)return;
+    if(m.t==='st')this.ref.child('st/'+this.me).set(m.s).catch(()=>{});
+    else if(m.t==='kick')this.ref.child('kq').push({id:this.me,x:m.x,y:m.y,fx:m.fx,fy:m.fy}).catch(()=>{})},
+  bcast(m){if(this.role!=='host'||!this.ref)return;
+    if(m.t==='w')this.ref.child('w').set(m).catch(()=>{});
+    else if(m.t==='goal'){this.goalN++;this.ref.child('goal').set({n:this.goalN,by:m.by,name:m.name,bi:m.bi}).catch(()=>{})}}};
+const cleanName=v=>String(v==null?'':v).replace(/[\u0000-\u001f\u007f-\u009f​-‏‪-‮]/g,'').trim().slice(0,12)||'Craque';
 const okCol=c=>COLS.includes(c)?c:COLS[0],okNum=n=>clamp(parseInt(n)||10,1,99),fin=v=>Number.isFinite(+v)?+v:0;
 function netMsg(t,err){const e=$('netS');e.textContent=t;e.classList.toggle('err',!!err)}
 function busy(b){['go','hostB','joinB'].forEach(id=>$(id).disabled=b)}
 function applySt(r,s){if(!Array.isArray(s))return;const x=clamp(fin(s[0]),0,N*T),y=clamp(fin(s[1]),0,N*T);
   if(r.x==null){r.x=x;r.y=y}r.vx=(x-(r.tx==null?x:r.tx))*12;r.vy=(y-(r.ty==null?y:r.ty))*12;r.tx=x;r.ty=y;r.fx=clamp(fin(s[2]),-1,1);r.fy=clamp(fin(s[3]),-1,1);r.mv=!!s[4];r.ang=s[5]==null?null:fin(s[5])}
 function hudNet(){const e=$('hN');if(net.role==='solo'){e.hidden=true;return}e.hidden=false;e.textContent=`👥 ${Object.keys(net.rp).length+1}/6 · ${net.code}`}
-function leaveNet(){try{net.peer&&net.peer.destroy()}catch(e){}net.peer=null;net.conns={};net.host=null;net.rp={};net.role='solo';net.me='H';hudNet()}
+let fdb=null;
+function db(){if(fdb)return fdb;const u=window.FB_DB_URL;if(!window.firebase||!u||u.indexOf('firebase')<0)return null;
+  try{firebase.initializeApp({databaseURL:u});fdb=firebase.database()}catch(e){fdb=null}return fdb}
+function listen(q,ev,fn){q.on(ev,fn);net.offs.push(()=>q.off(ev,fn))}
+function leaveNet(){const r=net.ref,role=net.role,me=net.me;net.offs.forEach(f=>{try{f()}catch(e){}});net.offs=[];
+  if(r){try{if(role==='host')r.remove();else if(role==='client'){r.child('pl/'+me).remove();r.child('st/'+me).remove()}}catch(e){}
+    try{r.onDisconnect().cancel();r.child('pl/'+me).onDisconnect().cancel();r.child('st/'+me).onDisconnect().cancel()}catch(e){}}
+  net.ref=null;net.rp={};net.kq=[];net.role='solo';net.me='H';hudNet()}
 const WORDS=['BOLA','GOL','BARCO','ILHA','GELO','PEIXE','CRAQUE','TIME'];
 let wl=null;function keepAwake(){try{if(navigator.wakeLock&&!wl)navigator.wakeLock.request('screen').then(l=>{wl=l;l.addEventListener('release',()=>{wl=null})}).catch(()=>{})}catch(e){}}
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&net.role!=='solo')keepAwake()});
-function hostGame(tries=0){
-  if(!window.Peer){netMsg('Não consegui ligar o modo online. Confira a internet e recarregue a página.',true);return}
+const NOFB='O modo online ainda não está ligado. Por enquanto dá para jogar sozinho.';
+const pid=()=>Math.random().toString(36).slice(2,10);
+function withTimeout(p,ms){return Promise.race([p,new Promise((_,rej)=>setTimeout(()=>rej(new Error('tempo')),ms))])}
+async function hostGame(tries=0){
+  const d=db();if(!d){netMsg(NOFB,true);return}
   readProf();busy(true);netMsg('Criando a partida...');
   const code=WORDS[Math.floor(Math.random()*WORDS.length)]+(100+Math.floor(Math.random()*900));
-  const pr=new Peer('ilhadoscraques-'+code.toLowerCase());let ok=false;
-  pr.on('open',()=>{ok=true;net.role='host';net.me='H';keepAwake();net.peer=pr;net.code=code;busy(false);startGame();toast(`Partida criada! Passe o código ${code} para os amigos.`);hudNet();
-    netMsg(`Partida ${code} criada.`)});
-  pr.on('connection',c=>{c.on('data',m=>onHostMsg(c,m));
-    c.on('close',()=>{const r=net.rp[c.peer];delete net.conns[c.peer];delete net.rp[c.peer];if(r){toast(`${r.name} saiu da partida.`);net.bcast({t:'left',id:c.peer})}hudNet()})});
-  pr.on('error',e=>{if(e.type==='unavailable-id'&&tries<5){pr.destroy();hostGame(tries+1);return}if(!ok){busy(false);netMsg('Não deu para criar a partida agora ('+e.type+'). Tente de novo em instantes.',true)}});
-  pr.on('disconnected',()=>{try{pr.reconnect()}catch(e){}});
+  const ref=d.ref('rooms/'+code);
+  try{
+    const snap=await withTimeout(ref.child('h').once('value'),12000);
+    if(snap.exists()&&tries<5){busy(false);return hostGame(tries+1)}
+    await ref.onDisconnect().remove();
+    await withTimeout(ref.set({h:{on:1,world:prof.code,name:prof.name,t:firebase.database.ServerValue.TIMESTAMP}}),12000);
+  }catch(e){busy(false);netMsg('Não deu para criar a partida agora. Confira a internet e tente de novo.',true);return}
+  net.role='host';net.me='H';net.ref=ref;net.code=code;net.goalN=0;keepAwake();busy(false);startGame();
+  toast(`Partida criada! Passe o código ${code} para os amigos.`);hudNet();netMsg(`Partida ${code} criada.`);
+  listen(ref.child('pl'),'child_added',s=>{const id=s.key,v=s.val()||{};if(net.rp[id])return;
+    if(Object.keys(net.rp).length>=5){ref.child('no/'+id).set(1).catch(()=>{});return}
+    net.rp[id]={id,name:cleanName(v.name),col:okCol(v.col),num:okNum(v.num),x:null,y:null};toast(`${net.rp[id].name} entrou na partida!`);hudNet()});
+  listen(ref.child('pl'),'child_removed',s=>{const r=net.rp[s.key];delete net.rp[s.key];if(r)toast(`${r.name} saiu da partida.`);hudNet()});
+  const onSt=s=>{const r=net.rp[s.key];if(r)applySt(r,s.val())};
+  listen(ref.child('st'),'child_added',onSt);listen(ref.child('st'),'child_changed',onSt);
+  listen(ref.child('kq'),'child_added',s=>{const m=s.val()||{};s.ref.remove().catch(()=>{});const r=net.rp[String(m.id)];
+    if(r&&r.x!=null&&net.kq.length<12){const x=fin(m.x),y=fin(m.y);if(Math.hypot(x-r.tx,y-r.ty)<120)net.kq.push({id:r.id,x,y,fx:clamp(fin(m.fx),-1,1),fy:clamp(fin(m.fy),-1,1),vx:0,vy:0})}});
+  listen(ref.child('h'),'value',s=>{if(net.role==='host'&&net.ref===ref&&!s.exists())ref.child('h').set({on:1,world:prof.code,name:prof.name,t:firebase.database.ServerValue.TIMESTAMP}).catch(()=>{})});
 }
-function onHostMsg(c,m){if(!m||typeof m!=='object')return;
-  if(m.t==='hello'){if(net.conns[c.peer])return;if(Object.keys(net.conns).length>=5){try{c.send({t:'full'})}catch(e){}setTimeout(()=>c.close(),400);return}
-    net.conns[c.peer]=c;net.rp[c.peer]={id:c.peer,name:cleanName(m.name),col:okCol(m.col),num:okNum(m.num),x:null,y:null};
-    c.send({t:'welcome',world:code,id:c.peer});toast(`${net.rp[c.peer].name} entrou na partida!`);hudNet();return}
-  const r=net.rp[c.peer];if(!r||!net.conns[c.peer])return;
-  if(m.t==='st')applySt(r,m.s);
-  else if(m.t==='kick'&&r.x!=null&&net.kq.length<12){const x=fin(m.x),y=fin(m.y);if(Math.hypot(x-r.tx,y-r.ty)<120)net.kq.push({id:c.peer,x,y,fx:clamp(fin(m.fx),-1,1),fy:clamp(fin(m.fy),-1,1),vx:0,vy:0})}
-}
-function joinGame(retry=0){
-  if(!window.Peer){netMsg('Não consegui ligar o modo online. Confira a internet e recarregue a página.',true);return}
-  const rc=$('room').value.toUpperCase().replace(/[^A-Z0-9]/g,'');if(!rc){netMsg('Digite o código que o amigo recebeu.',true);$('room').focus();return}
+async function joinGame(){
+  const d=db();if(!d){netMsg(NOFB,true);return}
+  const rc=$('room').value.toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,10);if(!rc){netMsg('Digite o código que o amigo recebeu.',true);$('room').focus();return}
   readProf();busy(true);netMsg('Procurando a partida '+rc+'...');
-  const pr=new Peer();let done=false;const fail=t=>{if(done)return;done=true;busy(false);netMsg(t,true);try{pr.destroy()}catch(e){}};
-  const NF='Não achei a partida '+rc+'. Confira o código e peça para quem criou deixar o jogo aberto, com a tela ligada. Se estiver na internet da escola ou de empresa, tente outra rede (ou o 4G).';
-  const again=t=>{if(done)return;if(retry<1){done=true;try{pr.destroy()}catch(e){}netMsg('Tentando de novo...');setTimeout(()=>joinGame(1),800);return}fail(t)};
-  const to=setTimeout(()=>again(NF),20000);
-  pr.on('open',()=>{const c=pr.connect('ilhadoscraques-'+rc.toLowerCase(),{reliable:true});
-    c.on('open',()=>c.send({t:'hello',name:prof.name,col:prof.col,num:prof.num}));
-    c.on('data',m=>{if(!m||typeof m!=='object')return;
-      if(m.t==='full'){clearTimeout(to);fail('Essa partida já está cheia (6 jogadores).');return}
-      if(m.t==='welcome'&&!done){done=true;clearTimeout(to);busy(false);net.role='client';net.host=c;keepAwake();net.peer=pr;net.me=String(m.id);net.code=rc;
-        prof.code=String(m.world||'FAMILIA').toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,16)||'FAMILIA';$('code').value=prof.code;startGame();toast(`Você entrou na partida ${rc}!`);hudNet();netMsg(`Na partida ${rc}.`);return}
-      if(net.role==='client'&&net.host===c)onClientMsg(m)});
-    c.on('close',()=>{if(net.role==='client'&&net.host===c){toast('A partida acabou. Você continua jogando sozinho.');leaveNet()}})});
-  pr.on('error',e=>{clearTimeout(to);if(net.role==='client')return;again(e.type==='peer-unavailable'?NF:'Não deu para conectar agora ('+e.type+'). Recarregue a página e tente de novo; se continuar, tente outra rede.')});
+  const ref=d.ref('rooms/'+rc),id=pid();let h,pl;
+  try{h=await withTimeout(ref.child('h').once('value'),12000);pl=await withTimeout(ref.child('pl').once('value'),12000)}
+  catch(e){busy(false);netMsg('Não consegui falar com o servidor. Confira a internet e tente de novo.',true);return}
+  if(!h.exists()){busy(false);netMsg('Não achei a partida '+rc+'. Confira o código e peça para quem criou deixar o jogo aberto, com a tela ligada.',true);return}
+  if(pl.numChildren()>=5){busy(false);netMsg('Essa partida já está cheia (6 jogadores).',true);return}
+  try{await ref.child('pl/'+id).onDisconnect().remove();await ref.child('st/'+id).onDisconnect().remove();
+    await withTimeout(ref.child('pl/'+id).set({name:prof.name,col:prof.col,num:prof.num}),12000)}
+  catch(e){busy(false);netMsg('Não deu para entrar agora. Tente de novo.',true);return}
+  const hv=h.val()||{};net.role='client';net.me=id;net.ref=ref;net.code=rc;keepAwake();busy(false);
+  prof.code=String(hv.world||'FAMILIA').toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,16)||'FAMILIA';$('code').value=prof.code;startGame();
+  toast(`Você entrou na partida ${rc}!`);hudNet();netMsg(`Na partida ${rc}.`);
+  let first=true;
+  listen(ref.child('w'),'value',s=>{const m=s.val();if(m&&net.role==='client')onClientMsg(m)});
+  listen(ref.child('goal'),'value',s=>{const g=s.val();if(first){first=false;return}if(g&&net.role==='client')onClientMsg({t:'goal',by:g.by,name:g.name,bi:g.bi})});
+  listen(ref.child('h'),'value',s=>{if(!s.exists()&&net.role==='client'&&net.ref===ref){toast('A partida acabou. Você continua jogando sozinho.');leaveNet();netMsg('A partida '+rc+' acabou.')}});
+  listen(ref.child('no/'+id),'value',s=>{if(s.val()&&net.role==='client'&&net.ref===ref){toast('Essa partida já está cheia (6 jogadores).');leaveNet()}});
 }
 function onClientMsg(m){
   if(m.t==='w'&&m.p&&typeof m.p==='object'){const seenIds={};
@@ -425,7 +446,7 @@ function onClientMsg(m){
     if(Array.isArray(m.k))m.k.forEach((v,i)=>{if(keepers[i])keepers[i].ty=fin(v)});hudNet()}
   else if(m.t==='goal'){goalFx(String(m.by),cleanName(m.name),clamp(parseInt(m.bi)||0,0,balls.length-1))}
 }
-function netTick(dt){if(net.role==='solo')return;net.tick-=dt;if(net.tick>0)return;net.tick=1/15;
+function netTick(dt){if(net.role==='solo')return;net.tick-=dt;if(net.tick>0)return;net.tick=1/10;
   const st=[Math.round(player.x),Math.round(player.y),+player.fx.toFixed(2),+player.fy.toFixed(2),player.mv?1:0,player.boat?+player.boat.ang.toFixed(2):null];
   if(net.role==='client'){net.send({t:'st',s:st});return}
   const p={H:[prof.name,prof.col,prof.num,...st]};

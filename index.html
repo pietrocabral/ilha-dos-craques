@@ -106,7 +106,8 @@ small{display:block;color:#5b6670;font-size:13px;margin-top:4px}
   <button class="btn" data-close>Voltar a jogar</button>
 </div></div>
 
-<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="peerjs.min.js"></script>
+<script>window.Peer||document.write('<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"><\/script>')</script>
 <script>
 {
 const $=id=>document.getElementById(id);
@@ -375,12 +376,14 @@ function applySt(r,s){if(!Array.isArray(s))return;const x=clamp(fin(s[0]),0,N*T)
 function hudNet(){const e=$('hN');if(net.role==='solo'){e.hidden=true;return}e.hidden=false;e.textContent=`👥 ${Object.keys(net.rp).length+1}/6 · ${net.code}`}
 function leaveNet(){try{net.peer&&net.peer.destroy()}catch(e){}net.peer=null;net.conns={};net.host=null;net.rp={};net.role='solo';net.me='H';hudNet()}
 const WORDS=['BOLA','GOL','BARCO','ILHA','GELO','PEIXE','CRAQUE','TIME'];
+let wl=null;function keepAwake(){try{if(navigator.wakeLock&&!wl)navigator.wakeLock.request('screen').then(l=>{wl=l;l.addEventListener('release',()=>{wl=null})}).catch(()=>{})}catch(e){}}
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&net.role!=='solo')keepAwake()});
 function hostGame(tries=0){
   if(!window.Peer){netMsg('Não consegui ligar o modo online. Confira a internet e recarregue a página.',true);return}
   readProf();busy(true);netMsg('Criando a partida...');
   const code=WORDS[Math.floor(Math.random()*WORDS.length)]+(100+Math.floor(Math.random()*900));
   const pr=new Peer('ilhadoscraques-'+code.toLowerCase());let ok=false;
-  pr.on('open',()=>{ok=true;net.role='host';net.me='H';net.peer=pr;net.code=code;busy(false);startGame();toast(`Partida criada! Passe o código ${code} para os amigos.`);hudNet();
+  pr.on('open',()=>{ok=true;net.role='host';net.me='H';keepAwake();net.peer=pr;net.code=code;busy(false);startGame();toast(`Partida criada! Passe o código ${code} para os amigos.`);hudNet();
     netMsg(`Partida ${code} criada.`)});
   pr.on('connection',c=>{c.on('data',m=>onHostMsg(c,m));
     c.on('close',()=>{const r=net.rp[c.peer];delete net.conns[c.peer];delete net.rp[c.peer];if(r){toast(`${r.name} saiu da partida.`);net.bcast({t:'left',id:c.peer})}hudNet()})});
@@ -395,21 +398,23 @@ function onHostMsg(c,m){if(!m||typeof m!=='object')return;
   if(m.t==='st')applySt(r,m.s);
   else if(m.t==='kick'&&r.x!=null&&net.kq.length<12){const x=fin(m.x),y=fin(m.y);if(Math.hypot(x-r.tx,y-r.ty)<120)net.kq.push({id:c.peer,x,y,fx:clamp(fin(m.fx),-1,1),fy:clamp(fin(m.fy),-1,1),vx:0,vy:0})}
 }
-function joinGame(){
+function joinGame(retry=0){
   if(!window.Peer){netMsg('Não consegui ligar o modo online. Confira a internet e recarregue a página.',true);return}
   const rc=$('room').value.toUpperCase().replace(/[^A-Z0-9]/g,'');if(!rc){netMsg('Digite o código que o amigo recebeu.',true);$('room').focus();return}
   readProf();busy(true);netMsg('Procurando a partida '+rc+'...');
   const pr=new Peer();let done=false;const fail=t=>{if(done)return;done=true;busy(false);netMsg(t,true);try{pr.destroy()}catch(e){}};
-  const to=setTimeout(()=>fail('Não achei a partida. Confira o código e se quem criou ainda está com o jogo aberto.'),15000);
+  const NF='Não achei a partida '+rc+'. Confira o código e peça para quem criou deixar o jogo aberto, com a tela ligada. Se estiver na internet da escola ou de empresa, tente outra rede (ou o 4G).';
+  const again=t=>{if(done)return;if(retry<1){done=true;try{pr.destroy()}catch(e){}netMsg('Tentando de novo...');setTimeout(()=>joinGame(1),800);return}fail(t)};
+  const to=setTimeout(()=>again(NF),20000);
   pr.on('open',()=>{const c=pr.connect('ilhadoscraques-'+rc.toLowerCase(),{reliable:true});
     c.on('open',()=>c.send({t:'hello',name:prof.name,col:prof.col,num:prof.num}));
     c.on('data',m=>{if(!m||typeof m!=='object')return;
       if(m.t==='full'){clearTimeout(to);fail('Essa partida já está cheia (6 jogadores).');return}
-      if(m.t==='welcome'&&!done){done=true;clearTimeout(to);busy(false);net.role='client';net.host=c;net.peer=pr;net.me=String(m.id);net.code=rc;
+      if(m.t==='welcome'&&!done){done=true;clearTimeout(to);busy(false);net.role='client';net.host=c;keepAwake();net.peer=pr;net.me=String(m.id);net.code=rc;
         prof.code=String(m.world||'FAMILIA').toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,16)||'FAMILIA';$('code').value=prof.code;startGame();toast(`Você entrou na partida ${rc}!`);hudNet();netMsg(`Na partida ${rc}.`);return}
       if(net.role==='client'&&net.host===c)onClientMsg(m)});
     c.on('close',()=>{if(net.role==='client'&&net.host===c){toast('A partida acabou. Você continua jogando sozinho.');leaveNet()}})});
-  pr.on('error',e=>{clearTimeout(to);if(net.role==='client')return;fail(e.type==='peer-unavailable'?'Não achei a partida. Confira o código e se quem criou ainda está com o jogo aberto.':'Não deu para conectar agora ('+e.type+').')});
+  pr.on('error',e=>{clearTimeout(to);if(net.role==='client')return;again(e.type==='peer-unavailable'?NF:'Não deu para conectar agora ('+e.type+'). Recarregue a página e tente de novo; se continuar, tente outra rede.')});
 }
 function onClientMsg(m){
   if(m.t==='w'&&m.p&&typeof m.p==='object'){const seenIds={};
